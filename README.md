@@ -30,6 +30,7 @@ npm run deploy
 - `POST /api/kundli/calculate`
 - `POST /api/kundli/ask` — SSE streaming by default; send `Accept: application/json` for `{ answer, demo, model }`
 - `POST /api/kundli/milan`
+- `POST /api/kundli/predictions`
 - `GET /api/cities?q=...`
 - `GET /api/health`
 
