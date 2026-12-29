@@ -4,7 +4,11 @@ import { z } from 'zod';
 import { inferTimezoneFromCoords, searchBundledCities } from './data/cities';
 import { calculateKundliChart } from './engine/ephemeris';
 import { calculateKundliMilan } from './engine/milan';
-import { generateMilanAiSummary, streamAstrologyReading } from './services/gemini';
+import {
+  generateLifeAreaPredictions,
+  generateMilanAiSummary,
+  streamAstrologyReading,
+} from './services/gemini';
 import { checkDailyRateLimit } from './services/rateLimit';
 import type { CityEntry, Env, KundliChartData } from './types';
 
@@ -100,6 +104,14 @@ const askSchema = z.object({
 const milanSchema = z.object({
   personA: birthInputSchema,
   personB: birthInputSchema,
+  language: z.enum(['en', 'hi', 'hinglish']).optional().default('en'),
+});
+
+const predictionsSchema = z.object({
+  chartData: z.custom<KundliChartData>(
+    (val) => Boolean(val && typeof val === 'object' && 'planets' in val && 'ascendant' in val),
+    'Valid chartData is required',
+  ),
   language: z.enum(['en', 'hi', 'hinglish']).optional().default('en'),
 });
 
@@ -283,6 +295,27 @@ app.post('/api/kundli/ask', async (c) => {
       'X-RateLimit-Limit': String(rateLimit.limit),
     },
   });
+});
+
+app.post('/api/kundli/predictions', async (c) => {
+  const body = await c.req.json().catch(() => null);
+  const parsed = predictionsSchema.safeParse(body);
+  if (!parsed.success) {
+    return c.json({ error: 'Invalid prediction request', details: parsed.error.flatten() }, 400);
+  }
+
+  try {
+    return c.json(await generateLifeAreaPredictions(
+      c.env,
+      parsed.data.chartData,
+      parsed.data.language,
+    ));
+  } catch (err) {
+    return c.json(
+      { error: err instanceof Error ? err.message : 'Failed to generate predictions' },
+      502,
+    );
+  }
 });
 
 app.post('/api/kundli/milan', async (c) => {

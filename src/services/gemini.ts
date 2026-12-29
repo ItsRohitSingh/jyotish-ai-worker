@@ -3,6 +3,7 @@ import type {
   Env,
   KundliChartData,
   KundliMilanResult,
+  LifeAreaPredictionsResult,
   ReadingLanguage,
 } from '../types';
 
@@ -145,9 +146,129 @@ Dosha Alerts: ${milan.doshaAlerts.length ? milan.doshaAlerts.join('; ') : 'None'
 Write a balanced, encouraging, mature 160–220 word synthesis highlighting their genuine strengths, how they can thoughtfully navigate any low-scoring Kutas or doshas, and reminding them that real alignment is also built through communication and mutual care. No fear-mongering.`;
 }
 
+export async function generateLifeAreaPredictions(
+  env: Env,
+  chartData: KundliChartData,
+  language: ReadingLanguage,
+): Promise<LifeAreaPredictionsResult> {
+  const apiKey = env.GEMINI_API_KEY?.trim();
+  const model = env.GEMINI_MODEL?.trim() || 'gemini-3.1-flash-lite';
+  if (!apiKey) {
+    return { predictions: [], generated: false };
+  }
+
+  const systemPrompt = buildAstrologerSystemPrompt(chartData, language);
+  const question = `Using only the verified chart data, return brief basic predictions for exactly these life areas:
+Career, Marriage, Behaviour, Wealth, Home, and Health.
+Return a JSON object with this exact shape:
+{"predictions":[{"area":"Career","prediction":"..."}, ...]}
+Keep each prediction to 2-3 sentences, constructive and non-fatalistic. Do not include markdown, commentary, or any area other than the six listed.`;
+
+  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+  const request = {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      systemInstruction: { parts: [{ text: systemPrompt }] },
+      contents: [{ role: 'user', parts: [{ text: question }] }],
+      generationConfig: {
+        temperature: 0.55,
+        maxOutputTokens: 900,
+        responseMimeType: 'application/json',
+      },
+    }),
+  };
+
+  let response: Response | undefined;
+  let lastStatus = 0;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    response = await fetch(endpoint, request);
+    lastStatus = response.status;
+    if (response.ok || ![429, 500, 502, 503, 504].includes(response.status)) {
+      break;
+    }
+    if (attempt < 2) {
+      await new Promise((resolve) => setTimeout(resolve, (attempt + 1) * 750));
+    }
+  }
+
+  if (!response?.ok) {
+    throw new Error(
+      `Gemini API returned HTTP ${lastStatus || response?.status || 'unknown'}${lastStatus === 503 ? ' (temporarily unavailable)' : ''}`,
+    );
+  }
+
+  const payload = (await response.json()) as {
+    candidates?: { content?: { parts?: { text?: string }[] } }[];
+  };
+  const text = payload.candidates?.[0]?.content?.parts?.map((part) => part.text ?? '').join('').trim() ?? '';
+  const parsed = parseLifeAreaJson(text);
+  const areas = ['Career', 'Marriage', 'Behaviour', 'Wealth', 'Home', 'Health'];
+  const predictions = parsed.predictions?.filter(
+    (item) => areas.includes(item.area) && typeof item.prediction === 'string',
+  );
+
+  if (!predictions || predictions.length !== areas.length) {
+    throw new Error('Gemini returned an incomplete life-area prediction');
+  }
+
+  return { predictions, generated: true, model };
+}
+
 function encodeSseEvent(event: string, data: unknown): Uint8Array {
   const encoder = new TextEncoder();
   return encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+}
+
+function parseLifeAreaJson(text: string): LifeAreaPredictionsResult {
+  let json = text.trim();
+  json = json.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim();
+
+  const objectStart = json.indexOf('{');
+  const objectEnd = json.lastIndexOf('}');
+  if (objectStart >= 0) {
+    json = json.slice(objectStart, objectEnd >= objectStart ? objectEnd + 1 : undefined);
+  }
+
+  try {
+    return JSON.parse(json) as LifeAreaPredictionsResult;
+  } catch {
+    let inString = false;
+    let escaped = false;
+    let repaired = '';
+    for (const character of json) {
+      if (inString) {
+        if (escaped) {
+          repaired += character;
+          escaped = false;
+        } else if (character === '\\') {
+          repaired += character;
+          escaped = true;
+        } else if (character === '"') {
+          repaired += character;
+          inString = false;
+        } else if (character === '\n' || character === '\r') {
+          repaired += '\\n';
+        } else if (character.charCodeAt(0) < 32) {
+          repaired += `\\u${character.charCodeAt(0).toString(16).padStart(4, '0')}`;
+        } else {
+          repaired += character;
+        }
+      } else {
+        repaired += character;
+        if (character === '"') inString = true;
+      }
+    }
+
+    try {
+      return JSON.parse(repaired) as LifeAreaPredictionsResult;
+    } catch {
+      const quoteCount = (repaired.match(/"/g) ?? []).length;
+      const hasOpenString = quoteCount % 2 === 1;
+      const candidate = `${repaired}${hasOpenString ? '"' : ''}]}`.replace(/]\]\}/g, ']}');
+      return JSON.parse(candidate) as LifeAreaPredictionsResult;
+    }
+  }
 }
 
 type GeminiResponse = {
@@ -177,7 +298,7 @@ export function streamAstrologyReading(params: {
 }): ReadableStream<Uint8Array> {
   const { env, chartData, question, history, language } = params;
   const apiKey = env.GEMINI_API_KEY?.trim();
-  const model = env.GEMINI_MODEL?.trim() || 'gemini-3.5-flash-lite';
+  const model = env.GEMINI_MODEL?.trim() || 'gemini-3.1-flash-lite';
 
   return new ReadableStream<Uint8Array>({
     async start(controller) {
@@ -319,7 +440,7 @@ export async function generateMilanAiSummary(
     return { text: milan.aiSummary, generated: false };
   }
 
-  const model = env.GEMINI_MODEL?.trim() || 'gemini-3.5-flash-lite';
+  const model = env.GEMINI_MODEL?.trim() || 'gemini-3.1-flash-lite';
   const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
 
   try {
