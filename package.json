@@ -1,0 +1,27 @@
+{
+  "name": "jyotish-ai-worker",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.19.0",
+    "npm": ">=10"
+  },
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "typecheck": "tsc --noEmit",
+    "test:ephemeris": "npx tsx scripts/verify-ephemeris.ts"
+  },
+  "dependencies": {
+    "astronomy-engine": "^2.1.19",
+    "hono": "^5.0.6",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20260401.0",
+    "tsx": "^4.19.3",
+    "typescript": "^5.8.3",
+    "wrangler": "^4.177.0"
+  }
+}

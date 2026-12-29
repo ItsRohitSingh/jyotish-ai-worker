@@ -1,0 +1,327 @@
+import { Hono } from 'hono';
+import { cors } from 'hono/cors';
+import { z } from 'zod';
+import { inferTimezoneFromCoords, searchBundledCities } from './data/cities';
+import { calculateKundliChart } from './engine/ephemeris';
+import { calculateKundliMilan } from './engine/milan';
+import { generateMilanAiSummary, streamAstrologyReading } from './services/gemini';
+import { checkDailyRateLimit } from './services/rateLimit';
+import type { CityEntry, Env, KundliChartData } from './types';
+
+const app = new Hono<{ Bindings: Env }>();
+
+async function collectSseReading(stream: ReadableStream<Uint8Array>): Promise<{
+  answer: string;
+  demo: boolean;
+  model: string;
+}> {
+  const text = await new Response(stream).text();
+  const answerParts: string[] = [];
+  let demo = false;
+  let model = '';
+
+  for (const block of text.replaceAll('\r\n', '\n').split('\n\n')) {
+    if (!block.trim()) continue;
+
+    let eventName = 'message';
+    const dataLines: string[] = [];
+    for (const line of block.split('\n')) {
+      if (line.startsWith('event:')) {
+        eventName = line.slice(6).trim();
+      } else if (line.startsWith('data:')) {
+        dataLines.push(line.slice(5).replace(/^ /, ''));
+      }
+    }
+
+    if (dataLines.length === 0) continue;
+    const data = dataLines.join('\n');
+
+    if (eventName === 'token') {
+      const payload = JSON.parse(data) as { text?: unknown };
+      if (typeof payload.text !== 'string') {
+        throw new Error('Gemini returned an invalid token event.');
+      }
+      answerParts.push(payload.text);
+    } else if (eventName === 'error') {
+      const payload = JSON.parse(data) as { message?: unknown; detail?: unknown };
+      const detail = typeof payload.detail === 'string' ? `: ${payload.detail}` : '';
+      throw new Error(
+        `${typeof payload.message === 'string' ? payload.message : 'Gemini streaming failed'}${detail}`,
+      );
+    } else if (eventName === 'done') {
+      const payload = JSON.parse(data) as { demo?: unknown; model?: unknown };
+      demo = payload.demo === true;
+      model = typeof payload.model === 'string' ? payload.model : '';
+    }
+  }
+
+  const answer = answerParts.join('').trim();
+  if (!answer) {
+    throw new Error('Gemini returned no answer text.');
+  }
+
+  return { answer, demo, model };
+}
+
+const birthInputSchema = z.object({
+  name: z.string().trim().min(1, 'Name is required').max(120),
+  dob: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'DOB must be YYYY-MM-DD'),
+  tob: z
+    .string()
+    .regex(/^\d{2}:\d{2}$/, 'TOB must be HH:mm (24h)')
+    .optional()
+    .or(z.literal('')),
+  timeUnknown: z.boolean().optional().default(false),
+  place: z.string().max(180).optional(),
+  lat: z.number().min(-90).max(90),
+  lng: z.number().min(-180).max(180),
+  timezone: z.string().min(1).max(80).default('Asia/Kolkata'),
+});
+
+const askSchema = z.object({
+  chartData: z.custom<KundliChartData>(
+    (val) => Boolean(val && typeof val === 'object' && 'planets' in val && 'ascendant' in val),
+    'Valid chartData is required',
+  ),
+  question: z.string().trim().min(2, 'Please enter a question').max(1200),
+  history: z
+    .array(
+      z.object({
+        role: z.enum(['user', 'assistant']),
+        content: z.string().max(6000),
+        timestamp: z.string().optional(),
+      }),
+    )
+    .optional()
+    .default([]),
+  language: z.enum(['en', 'hi', 'hinglish']).optional().default('en'),
+});
+
+const milanSchema = z.object({
+  personA: birthInputSchema,
+  personB: birthInputSchema,
+  language: z.enum(['en', 'hi', 'hinglish']).optional().default('en'),
+});
+
+app.use(
+  '/api/*',
+  cors({
+    origin: (origin, c) => {
+      const configured = c.env.CORS_ORIGIN?.trim();
+      if (!configured || configured === '*') return origin || '*';
+      const allowlist = configured.split(',').map((s: string) => s.trim());
+      return allowlist.includes(origin) ? origin : allowlist[0];
+    },
+    allowMethods: ['GET', 'POST', 'OPTIONS'],
+    allowHeaders: ['Content-Type', 'Authorization'],
+    exposeHeaders: ['X-RateLimit-Remaining', 'X-RateLimit-Limit'],
+    maxAge: 86400,
+  }),
+);
+
+app.get('/api/health', (c) => {
+  return c.json({
+    ok: true,
+    service: 'jyotish-ai-worker',
+    ayanamsa: 'Lahiri (Chitrapaksha)',
+    geminiConfigured: Boolean(c.env.GEMINI_API_KEY?.trim()),
+    timestamp: new Date().toISOString(),
+  });
+});
+
+/**
+ * Instant city autocomplete backed by bundled Indian & global cities dataset,
+ * with OpenStreetMap Nominatim fallback for smaller towns.
+ */
+app.get('/api/cities', async (c) => {
+  const q = c.req.query('q')?.trim() ?? '';
+  const bundled = searchBundledCities(q, 8);
+
+  if (q.length < 3 || bundled.length >= 5) {
+    return c.json({ cities: bundled, source: 'bundled' });
+  }
+
+  try {
+    const nomUrl = `https://nominatim.openstreetmap.org/search?format=json&limit=5&addressdetails=1&q=${encodeURIComponent(q)}`;
+    const res = await fetch(nomUrl, {
+      headers: {
+        'User-Agent': 'JyotishAI/1.0 (https://jyotish-ai.example)',
+        Accept: 'application/json',
+      },
+    });
+
+    if (!res.ok) {
+      return c.json({ cities: bundled, source: 'bundled' });
+    }
+
+    const items = (await res.json()) as Array<{
+      display_name: string;
+      lat: string;
+      lon: string;
+      address?: {
+        city?: string;
+        town?: string;
+        village?: string;
+        state?: string;
+        country?: string;
+      };
+    }>;
+
+    const remote: CityEntry[] = items.map((item) => {
+      const lat = Number(item.lat);
+      const lng = Number(item.lon);
+      const cityName =
+        item.address?.city ||
+        item.address?.town ||
+        item.address?.village ||
+        item.display_name.split(',')[0].trim();
+      const state = item.address?.state || '';
+      const country = item.address?.country || '';
+      return {
+        name: cityName,
+        state,
+        country,
+        lat: Number(lat.toFixed(4)),
+        lng: Number(lng.toFixed(4)),
+        timezone: inferTimezoneFromCoords(lat, lng, country),
+      };
+    });
+
+    const merged = [...bundled];
+    for (const r of remote) {
+      const dup = merged.some(
+        (m) => m.name.toLowerCase() === r.name.toLowerCase() && m.country.toLowerCase() === r.country.toLowerCase(),
+      );
+      if (!dup) merged.push(r);
+    }
+
+    return c.json({ cities: merged.slice(0, 8), source: 'hybrid' });
+  } catch {
+    return c.json({ cities: bundled, source: 'bundled' });
+  }
+});
+
+app.post('/api/kundli/calculate', async (c) => {
+  const body = await c.req.json().catch(() => null);
+  const parsed = birthInputSchema.safeParse(body);
+
+  if (!parsed.success) {
+    return c.json(
+      { error: 'Invalid birth chart input', details: parsed.error.flatten() },
+      400,
+    );
+  }
+
+  try {
+    const chartData = calculateKundliChart({
+      ...parsed.data,
+      tob: parsed.data.tob || undefined,
+    });
+    return c.json(chartData);
+  } catch (err) {
+    return c.json(
+      { error: err instanceof Error ? err.message : 'Failed to calculate chart' },
+      500,
+    );
+  }
+});
+
+app.post('/api/kundli/ask', async (c) => {
+  const body = await c.req.json().catch(() => null);
+  const parsed = askSchema.safeParse(body);
+
+  if (!parsed.success) {
+    return c.json(
+      { error: 'Invalid consultation request', details: parsed.error.flatten() },
+      400,
+    );
+  }
+
+  const clientIp =
+    c.req.header('CF-Connecting-IP') ||
+    c.req.header('X-Forwarded-For')?.split(',')[0]?.trim() ||
+    '127.0.0.1';
+
+  const rateLimit = await checkDailyRateLimit(c.env, clientIp);
+  if (!rateLimit.allowed) {
+    return c.json(
+      {
+        error: `Daily free consultation limit (${rateLimit.limit}/day) reached.`,
+        rateLimit,
+      },
+      429,
+    );
+  }
+
+  const stream = streamAstrologyReading({
+    env: c.env,
+    chartData: parsed.data.chartData,
+    question: parsed.data.question,
+    history: parsed.data.history,
+    language: parsed.data.language,
+  });
+
+  const accept = c.req.header('Accept') ?? '';
+  if (accept.includes('application/json') && !accept.includes('text/event-stream')) {
+    try {
+      return c.json(await collectSseReading(stream));
+    } catch (err) {
+      return c.json(
+        { error: err instanceof Error ? err.message : 'Failed to generate reading' },
+        502,
+      );
+    }
+  }
+
+  return new Response(stream, {
+    status: 200,
+    headers: {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache, no-transform',
+      Connection: 'keep-alive',
+      'X-RateLimit-Remaining': String(rateLimit.remaining),
+      'X-RateLimit-Limit': String(rateLimit.limit),
+    },
+  });
+});
+
+app.post('/api/kundli/milan', async (c) => {
+  const body = await c.req.json().catch(() => null);
+  const parsed = milanSchema.safeParse(body);
+
+  if (!parsed.success) {
+    return c.json(
+      { error: 'Invalid compatibility input', details: parsed.error.flatten() },
+      400,
+    );
+  }
+
+  try {
+    const chartA = calculateKundliChart({
+      ...parsed.data.personA,
+      tob: parsed.data.personA.tob || undefined,
+    });
+    const chartB = calculateKundliChart({
+      ...parsed.data.personB,
+      tob: parsed.data.personB.tob || undefined,
+    });
+
+    const result = calculateKundliMilan(chartA, chartB);
+    const ai = await generateMilanAiSummary(c.env, result, parsed.data.language);
+    result.aiSummary = ai.text;
+    result.aiGenerated = ai.generated;
+
+    return c.json(result);
+  } catch (err) {
+    return c.json(
+      { error: err instanceof Error ? err.message : 'Failed to compute Kundli Milan' },
+      500,
+    );
+  }
+});
+
+app.onError((err, c) => {
+  return c.json({ error: err.message || 'Internal Server Error' }, 500);
+});
+
+export default app;

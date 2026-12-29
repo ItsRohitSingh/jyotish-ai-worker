@@ -1,0 +1,21 @@
+name = "jyotish-ai-worker"
+main = "src/index.ts"
+compatibility_date = "2026-04-01"
+compatibility_flags = ["nodejs_compat"]
+
+[vars]
+ENVIRONMENT = "development"
+CORS_ORIGIN = "*"
+GEMINI_MODEL = "gemini-3.5-flash-lite"
+FREE_DAILY_LIMIT = "5"
+
+# Uncomment and replace IDs when deploying to Cloudflare:
+# [[kv_namespaces]]
+# binding = "RATE_LIMIT_KV"
+# id = "YOUR_KV_NAMESPACE_ID"
+
+# Optional D1 binding for future Razorpay/Stripe credit checks & saved readings:
+# [[d1_databases]]
+# binding = "DB"
+# database_name = "jyotish-ai-db"
+# database_id = "YOUR_D1_DATABASE_ID"
