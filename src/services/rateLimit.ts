@@ -18,10 +18,11 @@ const memoryCounters = new Map<string, number>();
 export async function checkDailyRateLimit(
   env: Env,
   clientIp: string,
+  operation: 'ask' | 'predictions' | 'milan' = 'ask',
 ): Promise<RateLimitResult> {
   const limit = Math.max(1, Number(env.FREE_DAILY_LIMIT ?? '5') || 5);
   const today = new Date().toISOString().slice(0, 10);
-  const key = `rl:${today}:${clientIp || 'unknown'}`;
+  const key = `rl:${operation}:${today}:${clientIp || 'unknown'}`;
 
   let currentCount = 0;
 

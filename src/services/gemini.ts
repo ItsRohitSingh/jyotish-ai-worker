@@ -10,9 +10,9 @@ import type {
 function languageInstruction(language: ReadingLanguage): string {
   switch (language) {
     case 'hi':
-      return 'Respond entirely in warm, refined, natural Hindi (Devanagari script), while keeping technical Sanskrit terms (like Lagna, Mahadasha, Antardasha, Navamsa, Nakshatra, Gochara) clear and poetic.';
+      return 'OUTPUT LANGUAGE OVERRIDE: Respond entirely in warm, refined, natural Hindi written in Devanagari script. Do not write the answer in English. Technical Sanskrit/Jyotish terms may remain in their standard Sanskrit forms.';
     case 'hinglish':
-      return 'Respond in warm, conversational Hinglish (Hindi written in Roman script blended naturally with clear English words), respectful and soothing like a modern mentor-astrologer.';
+      return 'OUTPUT LANGUAGE OVERRIDE: Respond entirely in conversational Hinglish using Hindi words written in Roman script (Latin alphabet), naturally mixed with a few clear English words. This is mandatory: do not return complete English sentences, and do not use Devanagari script. Every prediction sentence must contain Roman-script Hindi/Hinglish wording.';
     case 'en':
     default:
       return 'Respond in articulate, empathetic, evocative English, using authentic Sanskrit Jyotish terms gracefully with brief context where helpful.';
@@ -158,7 +158,14 @@ export async function generateLifeAreaPredictions(
   }
 
   const systemPrompt = buildAstrologerSystemPrompt(chartData, language);
-  const question = `Using only the verified chart data, return brief basic predictions for exactly these life areas:
+  const hinglishContract = language === 'hinglish'
+    ? '\nMANDATORY HINGLISH FORMAT: Every prediction must be written in Roman-script Hindi (Latin letters), for example "Aapka career..." or "Rishton mein..." . Do not output an English-only prediction. The output language is Hinglish, not English. No Devanagari is allowed.'
+    : language === 'hi'
+      ? '\nMANDATORY HINDI FORMAT: Every prediction must be written in Devanagari Hindi. Do not output English-only predictions.'
+      : '';
+  const question = `${languageInstruction(language)}${hinglishContract}
+
+Using only the verified chart data, return brief basic predictions for exactly these life areas:
 Career, Marriage, Behaviour, Wealth, Home, and Health.
 Return a JSON object with this exact shape:
 {"predictions":[{"area":"Career","prediction":"..."}, ...]}
@@ -317,12 +324,13 @@ export function streamAstrologyReading(params: {
 
       try {
         const systemPrompt = buildAstrologerSystemPrompt(chartData, language);
+        const languageRequest = `${languageInstruction(language)}\n\nThe user's selected output language is ${language === 'hi' ? 'Hindi (Devanagari)' : language === 'hinglish' ? 'Hinglish (Hindi in Roman script)' : 'English'}; every response text must use that language, even if earlier chat messages are in another language.`;
         const contents = [
           ...history.slice(-10).map((m) => ({
             role: m.role === 'assistant' ? 'model' : 'user',
             parts: [{ text: m.content }],
           })),
-          { role: 'user', parts: [{ text: question }] },
+          { role: 'user', parts: [{ text: `${languageRequest}\n\nUser question: ${question}` }] },
         ];
 
         const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:streamGenerateContent?alt=sse&key=${encodeURIComponent(apiKey)}`;
@@ -442,13 +450,14 @@ export async function generateMilanAiSummary(
 
   const model = env.GEMINI_MODEL?.trim() || 'gemini-3.1-flash-lite';
   const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+  const languageRequest = `${languageInstruction(language)}\n\nThe selected output language is ${language === 'hi' ? 'Hindi (Devanagari)' : language === 'hinglish' ? 'Hinglish (Hindi in Roman script)' : 'English'}; return the entire synthesis in that language.`;
 
   try {
     const res = await fetch(endpoint, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        contents: [{ role: 'user', parts: [{ text: buildMilanSynthesisPrompt(milan, language) }] }],
+        contents: [{ role: 'user', parts: [{ text: `${languageRequest}\n\n${buildMilanSynthesisPrompt(milan, language)}` }] }],
         generationConfig: { temperature: 0.65, maxOutputTokens: 500 },
       }),
     });

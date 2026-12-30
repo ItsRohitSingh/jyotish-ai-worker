@@ -254,7 +254,7 @@ app.post('/api/kundli/ask', async (c) => {
     c.req.header('X-Forwarded-For')?.split(',')[0]?.trim() ||
     '127.0.0.1';
 
-  const rateLimit = await checkDailyRateLimit(c.env, clientIp);
+  const rateLimit = await checkDailyRateLimit(c.env, clientIp, 'ask');
   if (!rateLimit.allowed) {
     return c.json(
       {
@@ -304,12 +304,28 @@ app.post('/api/kundli/predictions', async (c) => {
     return c.json({ error: 'Invalid prediction request', details: parsed.error.flatten() }, 400);
   }
 
+  const clientIp =
+    c.req.header('CF-Connecting-IP') ||
+    c.req.header('X-Forwarded-For')?.split(',')[0]?.trim() ||
+    '127.0.0.1';
+  const rateLimit = await checkDailyRateLimit(c.env, clientIp, 'predictions');
+  if (!rateLimit.allowed) {
+    return c.json(
+      { error: `Daily prediction limit (${rateLimit.limit}/day) reached.`, rateLimit },
+      429,
+    );
+  }
+
   try {
-    return c.json(await generateLifeAreaPredictions(
+    const result = await generateLifeAreaPredictions(
       c.env,
       parsed.data.chartData,
       parsed.data.language,
-    ));
+    );
+    return c.json(result, 200, {
+      'X-RateLimit-Remaining': String(rateLimit.remaining),
+      'X-RateLimit-Limit': String(rateLimit.limit),
+    });
   } catch (err) {
     return c.json(
       { error: err instanceof Error ? err.message : 'Failed to generate predictions' },
