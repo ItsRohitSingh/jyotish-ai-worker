@@ -9,7 +9,7 @@ import {
   generateMilanAiSummary,
   streamAstrologyReading,
 } from './services/gemini';
-import type { CityEntry, Env, KundliChartData } from './types';
+import type { CityEntry, Env, KundliChartData, KundliMilanResult } from './types';
 
 type AppVariables = { userId: string };
 const app = new Hono<{ Bindings: Env; Variables: AppVariables }>();
@@ -230,6 +230,7 @@ const birthInputSchema = z.object({
   lat: z.number().min(-90).max(90),
   lng: z.number().min(-180).max(180),
   timezone: z.string().min(1).max(80).default('Asia/Kolkata'),
+  consultationMode: z.enum(['single', 'transit']).optional().default('single'),
 });
 
 const askSchema = z.object({
@@ -306,7 +307,7 @@ app.get('/api/history', async (c) => {
   const headers = supabaseHeaders(c, false);
   const [queryResponse, chatResponse] = await Promise.all([
     fetch(
-      `${url}/rest/v1/query_history?user_id=eq.${encodeURIComponent(userId)}&endpoint=eq./api/kundli/calculate&select=id,endpoint,request_payload,response_payload,created_at&order=created_at.desc&limit=100`,
+      `${url}/rest/v1/query_history?user_id=eq.${encodeURIComponent(userId)}&endpoint=in.(/api/kundli/calculate,/api/kundli/milan)&select=id,endpoint,request_payload,response_payload,created_at&order=created_at.desc&limit=100`,
       { headers },
     ),
     fetch(
@@ -320,8 +321,9 @@ app.get('/api/history', async (c) => {
   const [queryRows, chatRows] = await Promise.all([
     queryResponse.json() as Promise<Array<{
       id: string;
-      request_payload: { place?: string };
-      response_payload: KundliChartData;
+      endpoint: string;
+      request_payload: { place?: string; consultationMode?: 'single' | 'transit' };
+      response_payload: KundliChartData | KundliMilanResult;
       created_at: string;
     }>>,
     chatResponse.json() as Promise<Array<{
@@ -346,18 +348,33 @@ app.get('/api/history', async (c) => {
       createdAt: row.created_at,
       updatedAt: row.updated_at,
     })),
-    ...queryRows
-      .filter((row) => row.response_payload?.meta)
-      .map((row) => ({
+    ...queryRows.map((row) => {
+      if (row.endpoint === '/api/kundli/milan') {
+        const milan = row.response_payload as KundliMilanResult;
+        return {
+          id: row.id,
+          kind: 'milan' as const,
+          title: `${milan.personAChart.meta.name} + ${milan.personBChart.meta.name}`,
+          chart: milan.personAChart,
+          milan,
+          messages: [] as Array<{ role: 'user' | 'assistant'; content: string; timestamp?: string }>,
+          language: 'en',
+          createdAt: row.created_at,
+          updatedAt: row.created_at,
+        };
+      }
+      const chart = row.response_payload as KundliChartData;
+      return {
         id: row.id,
-        kind: 'chart' as const,
-        title: row.response_payload.meta.name,
-        chart: row.response_payload,
+        kind: (row.request_payload?.consultationMode === 'transit' ? 'transit' : 'chart') as 'chart' | 'transit',
+        title: chart.meta.name,
+        chart,
         messages: [] as Array<{ role: 'user' | 'assistant'; content: string; timestamp?: string }>,
         language: 'en',
         createdAt: row.created_at,
         updatedAt: row.created_at,
-      })),
+      };
+    }),
   ];
   return c.json(entries);
 });
@@ -367,7 +384,7 @@ app.delete('/api/history/:id', async (c) => {
   const kind = c.req.query('kind') ?? 'chat';
   const url = c.env.SUPABASE_URL?.replace(/\/+$/, '');
   const userId = c.get('userId');
-  const table = kind === 'chart' ? 'query_history' : 'chat_sessions';
+  const table = kind === 'chat' ? 'chat_sessions' : 'query_history';
   const response = await fetch(
     `${url}/rest/v1/${table}?user_id=eq.${encodeURIComponent(userId)}&id=eq.${encodeURIComponent(id)}`,
     { method: 'DELETE', headers: supabaseHeaders(c, false) },
@@ -506,7 +523,7 @@ app.post('/api/kundli/calculate', async (c) => {
     await saveHistory(c, {
       endpoint: '/api/kundli/calculate',
       question: parsed.data.place,
-      language: 'en',
+      language: parsed.data.consultationMode,
       requestPayload: parsed.data,
       responsePayload: chartData,
     });
