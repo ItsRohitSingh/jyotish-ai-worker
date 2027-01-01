@@ -63,7 +63,7 @@ async function saveHistory(
 ): Promise<void> {
   const url = c.env.SUPABASE_URL?.replace(/\/+$/, '');
   const userId = c.get('userId');
-  await fetch(`${url}/rest/v1/query_history`, {
+  const response = await fetch(`${url}/rest/v1/query_history`, {
     method: 'POST',
     headers: { ...supabaseHeaders(c), Prefer: 'return=minimal' },
     body: JSON.stringify({
@@ -76,6 +76,66 @@ async function saveHistory(
       status: 'completed',
     }),
   });
+  if (!response.ok) {
+    const detail = await response.text();
+    console.error('Failed to save query history', response.status, detail);
+  }
+}
+
+async function saveChatHistory(
+  c: AppContext,
+  input: {
+    chartName: string;
+    question: string;
+    answer: string;
+    language: string;
+  },
+): Promise<void> {
+  const url = c.env.SUPABASE_URL?.replace(/\/+$/, '');
+  const userId = c.get('userId');
+  const sessionResponse = await fetch(`${url}/rest/v1/chat_sessions`, {
+    method: 'POST',
+    headers: {
+      ...supabaseHeaders(c),
+      Prefer: 'return=representation',
+    },
+    body: JSON.stringify({
+      user_id: userId,
+      chart_name: input.chartName,
+    }),
+  });
+  if (!sessionResponse.ok) {
+    console.error('Failed to create chat session', sessionResponse.status, await sessionResponse.text());
+    return;
+  }
+  const sessions = await sessionResponse.json() as Array<{ id: string }>;
+  const sessionId = sessions[0]?.id;
+  if (!sessionId) return;
+
+  const messagesResponse = await fetch(`${url}/rest/v1/chat_messages`, {
+    method: 'POST',
+    headers: {
+      ...supabaseHeaders(c),
+      Prefer: 'return=minimal',
+    },
+    body: JSON.stringify([
+      {
+        session_id: sessionId,
+        user_id: userId,
+        role: 'user',
+        content: input.question,
+      },
+      {
+        session_id: sessionId,
+        user_id: userId,
+        role: 'assistant',
+        content: input.answer,
+      },
+    ]),
+  });
+  if (!messagesResponse.ok) {
+    console.error('Failed to save chat messages', messagesResponse.status, await messagesResponse.text());
+  }
 }
 
 async function requireSupabaseAuth(c: AppContext, next: Next) {
@@ -253,6 +313,29 @@ app.get('/api/health', (c) => {
     }
     return c.json(await response.json());
   });
+
+  app.get('/api/usage', async (c) => {
+    const url = c.env.SUPABASE_URL?.replace(/\/+$/, '');
+    const userId = c.get('userId');
+    const today = new Date().toISOString().slice(0, 10);
+    const response = await fetch(
+      `${url}/rest/v1/daily_usage?user_id=eq.${encodeURIComponent(userId)}&usage_date=eq.${today}&operation=eq.ask&select=request_count`,
+      { headers: supabaseHeaders(c, false) },
+    );
+    if (!response.ok) {
+      return c.json({ error: 'Failed to load usage.' }, 502);
+    }
+    const rows = await response.json() as Array<{ request_count: number }>;
+    const used = rows[0]?.request_count ?? 0;
+    const limit = 5;
+    return c.json({
+      operation: 'ask',
+      used,
+      limit,
+      remaining: Math.max(0, limit - used),
+      resetDate: `${today}T23:59:59Z`,
+    });
+  });
 });
 
 /**
@@ -347,7 +430,7 @@ app.post('/api/kundli/calculate', async (c) => {
       ...parsed.data,
       tob: parsed.data.tob || undefined,
     });
-    void saveHistory(c, {
+    await saveHistory(c, {
       endpoint: '/api/kundli/calculate',
       question: parsed.data.place,
       language: 'en',
@@ -399,16 +482,26 @@ app.post('/api/kundli/ask', async (c) => {
     },
   }));
   const [clientStream, historyStream] = recordedStream.tee();
-  void (async () => {
-    const answer = await collectSseReading(historyStream).catch(() => '');
-    await saveHistory(c, {
+  const persistence = (async () => {
+    const reading = await collectSseReading(historyStream).catch(() => null);
+    const answer = reading?.answer ?? '';
+    await Promise.all([
+      saveHistory(c, {
       endpoint: '/api/kundli/ask',
       question: parsed.data.question,
       language: parsed.data.language,
       requestPayload: parsed.data,
       responsePayload: { answer },
-    });
+      }),
+      answer ? saveChatHistory(c, {
+        chartName: parsed.data.chartData.meta.name,
+        question: parsed.data.question,
+        answer,
+        language: parsed.data.language,
+      }) : Promise.resolve(),
+    ]);
   })();
+  c.executionCtx.waitUntil(persistence);
 
   const accept = c.req.header('Accept') ?? '';
   if (accept.includes('application/json') && !accept.includes('text/event-stream')) {
@@ -455,7 +548,7 @@ app.post('/api/kundli/predictions', async (c) => {
       parsed.data.chartData,
       parsed.data.language,
     );
-    void saveHistory(c, {
+    await saveHistory(c, {
       endpoint: '/api/kundli/predictions',
       language: parsed.data.language,
       requestPayload: parsed.data,
@@ -503,7 +596,7 @@ app.post('/api/kundli/milan', async (c) => {
     result.aiSummary = ai.text;
     result.aiGenerated = ai.generated;
 
-    void saveHistory(c, {
+    await saveHistory(c, {
       endpoint: '/api/kundli/milan',
       language: parsed.data.language,
       requestPayload: parsed.data,
