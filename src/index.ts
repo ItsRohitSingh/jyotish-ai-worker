@@ -1,4 +1,4 @@
-import { Hono } from 'hono';
+import { Hono, type Context, type Next } from 'hono';
 import { cors } from 'hono/cors';
 import { z } from 'zod';
 import { inferTimezoneFromCoords, searchBundledCities } from './data/cities';
@@ -9,10 +9,103 @@ import {
   generateMilanAiSummary,
   streamAstrologyReading,
 } from './services/gemini';
-import { checkDailyRateLimit } from './services/rateLimit';
 import type { CityEntry, Env, KundliChartData } from './types';
 
-const app = new Hono<{ Bindings: Env }>();
+type AppVariables = { userId: string };
+const app = new Hono<{ Bindings: Env; Variables: AppVariables }>();
+type AppContext = Context<{ Bindings: Env; Variables: AppVariables }>;
+
+function supabaseHeaders(c: AppContext, includeJson = true): Record<string, string> {
+  const headers: Record<string, string> = {
+    apikey: c.env.SUPABASE_ANON_KEY?.trim() ?? '',
+    Authorization: c.req.header('Authorization') ?? '',
+  };
+  if (includeJson) headers['Content-Type'] = 'application/json';
+  return headers;
+}
+
+async function consumeDailyLimit(
+  c: AppContext,
+  operation: 'ask' | 'predictions' | 'milan' | 'calculate',
+): Promise<{ allowed: boolean; remaining: number; limit: number; resetDate: string }> {
+  const limit = operation === 'ask'
+    ? 5
+    : Math.max(1, Number(c.env.FREE_DAILY_LIMIT ?? '5') || 5);
+  const url = c.env.SUPABASE_URL?.replace(/\/+$/, '');
+  const response = await fetch(`${url}/rest/v1/rpc/consume_daily_limit`, {
+    method: 'POST',
+    headers: supabaseHeaders(c),
+    body: JSON.stringify({ p_operation: operation, p_limit: limit }),
+  });
+  if (!response.ok) {
+    throw new Error(`Daily limit check failed (${response.status})`);
+  }
+  const rows = await response.json() as Array<{ allowed: boolean; remaining: number; request_count: number }>;
+  const row = rows[0];
+  const today = new Date().toISOString().slice(0, 10);
+  return {
+    allowed: row?.allowed === true,
+    remaining: row?.remaining ?? 0,
+    limit,
+    resetDate: `${today}T23:59:59Z`,
+  };
+}
+
+async function saveHistory(
+  c: AppContext,
+  input: {
+    endpoint: string;
+    question?: string;
+    language?: string;
+    requestPayload: unknown;
+    responsePayload: unknown;
+  },
+): Promise<void> {
+  const url = c.env.SUPABASE_URL?.replace(/\/+$/, '');
+  const userId = c.get('userId');
+  await fetch(`${url}/rest/v1/query_history`, {
+    method: 'POST',
+    headers: { ...supabaseHeaders(c), Prefer: 'return=minimal' },
+    body: JSON.stringify({
+      user_id: userId,
+      endpoint: input.endpoint,
+      question: input.question,
+      language: input.language,
+      request_payload: input.requestPayload,
+      response_payload: input.responsePayload,
+      status: 'completed',
+    }),
+  });
+}
+
+async function requireSupabaseAuth(c: AppContext, next: Next) {
+  const url = c.env.SUPABASE_URL?.replace(/\/+$/, '');
+  const anonKey = c.env.SUPABASE_ANON_KEY?.trim();
+  const authorization = c.req.header('Authorization') ?? '';
+
+  if (!url || !anonKey) {
+    return c.json({ error: 'Authentication is not configured.' }, 503);
+  }
+  if (!authorization.startsWith('Bearer ')) {
+    return c.json({ error: 'Authentication required.' }, 401);
+  }
+
+  const token = authorization.slice(7).trim();
+  const response = await fetch(`${url}/auth/v1/user`, {
+    headers: {
+      apikey: anonKey,
+      Authorization: `Bearer ${token}`,
+    },
+  });
+
+  if (!response.ok) {
+    return c.json({ error: 'Invalid or expired session.' }, 401);
+  }
+  const user = await response.json() as { id?: string };
+  if (!user.id) return c.json({ error: 'Invalid authentication response.' }, 401);
+  c.set('userId', user.id);
+  await next();
+}
 
 async function collectSseReading(stream: ReadableStream<Uint8Array>): Promise<{
   answer: string;
@@ -131,6 +224,14 @@ app.use(
   }),
 );
 
+app.use('/api/*', async (c, next) => {
+  if (c.req.path === '/api/health') {
+    await next();
+    return;
+  }
+  return requireSupabaseAuth(c, next);
+});
+
 app.get('/api/health', (c) => {
   return c.json({
     ok: true,
@@ -138,6 +239,19 @@ app.get('/api/health', (c) => {
     ayanamsa: 'Lahiri (Chitrapaksha)',
     geminiConfigured: Boolean(c.env.GEMINI_API_KEY?.trim()),
     timestamp: new Date().toISOString(),
+  });
+
+  app.get('/api/history', async (c) => {
+    const url = c.env.SUPABASE_URL?.replace(/\/+$/, '');
+    const userId = c.get('userId');
+    const response = await fetch(
+      `${url}/rest/v1/query_history?user_id=eq.${encodeURIComponent(userId)}&select=id,endpoint,question,language,request_payload,response_payload,status,created_at&order=created_at.desc&limit=100`,
+      { headers: supabaseHeaders(c, false) },
+    );
+    if (!response.ok) {
+      return c.json({ error: 'Failed to load history.' }, 502);
+    }
+    return c.json(await response.json());
   });
 });
 
@@ -225,9 +339,20 @@ app.post('/api/kundli/calculate', async (c) => {
   }
 
   try {
+    const rateLimit = await consumeDailyLimit(c, 'calculate');
+    if (!rateLimit.allowed) {
+      return c.json({ error: `Daily calculation limit (${rateLimit.limit}/day) reached.`, rateLimit }, 429);
+    }
     const chartData = calculateKundliChart({
       ...parsed.data,
       tob: parsed.data.tob || undefined,
+    });
+    void saveHistory(c, {
+      endpoint: '/api/kundli/calculate',
+      question: parsed.data.place,
+      language: 'en',
+      requestPayload: parsed.data,
+      responsePayload: chartData,
     });
     return c.json(chartData);
   } catch (err) {
@@ -249,12 +374,7 @@ app.post('/api/kundli/ask', async (c) => {
     );
   }
 
-  const clientIp =
-    c.req.header('CF-Connecting-IP') ||
-    c.req.header('X-Forwarded-For')?.split(',')[0]?.trim() ||
-    '127.0.0.1';
-
-  const rateLimit = await checkDailyRateLimit(c.env, clientIp, 'ask');
+  const rateLimit = await consumeDailyLimit(c, 'ask');
   if (!rateLimit.allowed) {
     return c.json(
       {
@@ -273,10 +393,27 @@ app.post('/api/kundli/ask', async (c) => {
     language: parsed.data.language,
   });
 
+  const recordedStream = stream.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
+    transform(chunk, controller) {
+      controller.enqueue(chunk);
+    },
+  }));
+  const [clientStream, historyStream] = recordedStream.tee();
+  void (async () => {
+    const answer = await collectSseReading(historyStream).catch(() => '');
+    await saveHistory(c, {
+      endpoint: '/api/kundli/ask',
+      question: parsed.data.question,
+      language: parsed.data.language,
+      requestPayload: parsed.data,
+      responsePayload: { answer },
+    });
+  })();
+
   const accept = c.req.header('Accept') ?? '';
   if (accept.includes('application/json') && !accept.includes('text/event-stream')) {
     try {
-      return c.json(await collectSseReading(stream));
+      return c.json(await collectSseReading(clientStream));
     } catch (err) {
       return c.json(
         { error: err instanceof Error ? err.message : 'Failed to generate reading' },
@@ -285,7 +422,7 @@ app.post('/api/kundli/ask', async (c) => {
     }
   }
 
-  return new Response(stream, {
+  return new Response(clientStream, {
     status: 200,
     headers: {
       'Content-Type': 'text/event-stream; charset=utf-8',
@@ -304,11 +441,7 @@ app.post('/api/kundli/predictions', async (c) => {
     return c.json({ error: 'Invalid prediction request', details: parsed.error.flatten() }, 400);
   }
 
-  const clientIp =
-    c.req.header('CF-Connecting-IP') ||
-    c.req.header('X-Forwarded-For')?.split(',')[0]?.trim() ||
-    '127.0.0.1';
-  const rateLimit = await checkDailyRateLimit(c.env, clientIp, 'predictions');
+  const rateLimit = await consumeDailyLimit(c, 'predictions');
   if (!rateLimit.allowed) {
     return c.json(
       { error: `Daily prediction limit (${rateLimit.limit}/day) reached.`, rateLimit },
@@ -322,6 +455,12 @@ app.post('/api/kundli/predictions', async (c) => {
       parsed.data.chartData,
       parsed.data.language,
     );
+    void saveHistory(c, {
+      endpoint: '/api/kundli/predictions',
+      language: parsed.data.language,
+      requestPayload: parsed.data,
+      responsePayload: result,
+    });
     return c.json(result, 200, {
       'X-RateLimit-Remaining': String(rateLimit.remaining),
       'X-RateLimit-Limit': String(rateLimit.limit),
@@ -346,6 +485,10 @@ app.post('/api/kundli/milan', async (c) => {
   }
 
   try {
+    const rateLimit = await consumeDailyLimit(c, 'milan');
+    if (!rateLimit.allowed) {
+      return c.json({ error: `Daily Milan limit (${rateLimit.limit}/day) reached.`, rateLimit }, 429);
+    }
     const chartA = calculateKundliChart({
       ...parsed.data.personA,
       tob: parsed.data.personA.tob || undefined,
@@ -360,6 +503,12 @@ app.post('/api/kundli/milan', async (c) => {
     result.aiSummary = ai.text;
     result.aiGenerated = ai.generated;
 
+    void saveHistory(c, {
+      endpoint: '/api/kundli/milan',
+      language: parsed.data.language,
+      requestPayload: parsed.data,
+      responsePayload: result,
+    });
     return c.json(result);
   } catch (err) {
     return c.json(
