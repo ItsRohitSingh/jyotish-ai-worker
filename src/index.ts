@@ -38,7 +38,9 @@ async function consumeDailyLimit(
     body: JSON.stringify({ p_operation: operation, p_limit: limit }),
   });
   if (!response.ok) {
-    throw new Error(`Daily limit check failed (${response.status})`);
+    const detail = await response.text();
+    console.error('Daily limit RPC failed', response.status, detail);
+    throw new Error('Unable to verify daily limit. Please try again.');
   }
   const rows = await response.json() as Array<{ allowed: boolean; remaining: number; request_count: number }>;
   const row = rows[0];
@@ -85,56 +87,51 @@ async function saveHistory(
 async function saveChatHistory(
   c: AppContext,
   input: {
+    sessionId: string;
     chartName: string;
-    question: string;
-    answer: string;
+    chartData: KundliChartData;
+    messages: Array<{ role: 'user' | 'assistant'; content: string; timestamp?: string }>;
     language: string;
   },
 ): Promise<void> {
   const url = c.env.SUPABASE_URL?.replace(/\/+$/, '');
   const userId = c.get('userId');
-  const sessionResponse = await fetch(`${url}/rest/v1/chat_sessions`, {
-    method: 'POST',
-    headers: {
-      ...supabaseHeaders(c),
-      Prefer: 'return=representation',
-    },
-    body: JSON.stringify({
-      user_id: userId,
-      chart_name: input.chartName,
-    }),
-  });
-  if (!sessionResponse.ok) {
-    console.error('Failed to create chat session', sessionResponse.status, await sessionResponse.text());
-    return;
-  }
-  const sessions = await sessionResponse.json() as Array<{ id: string }>;
-  const sessionId = sessions[0]?.id;
-  if (!sessionId) return;
-
-  const messagesResponse = await fetch(`${url}/rest/v1/chat_messages`, {
-    method: 'POST',
-    headers: {
-      ...supabaseHeaders(c),
-      Prefer: 'return=minimal',
-    },
-    body: JSON.stringify([
-      {
-        session_id: sessionId,
-        user_id: userId,
-        role: 'user',
-        content: input.question,
+  const response = await fetch(
+    `${url}/rest/v1/chat_sessions?user_id=eq.${encodeURIComponent(userId)}&id=eq.${encodeURIComponent(input.sessionId)}`,
+    {
+      method: 'PATCH',
+      headers: {
+        ...supabaseHeaders(c),
+        Prefer: 'return=representation',
       },
-      {
-        session_id: sessionId,
-        user_id: userId,
-        role: 'assistant',
-        content: input.answer,
-      },
-    ]),
-  });
-  if (!messagesResponse.ok) {
-    console.error('Failed to save chat messages', messagesResponse.status, await messagesResponse.text());
+      body: JSON.stringify({
+        chart_name: input.chartName,
+        chart_data: input.chartData,
+        language: input.language,
+        messages: input.messages,
+        updated_at: new Date().toISOString(),
+      }),
+    },
+  );
+  if (response.ok) {
+    const updated = await response.json() as Array<{ id: string }>;
+    if (updated.length === 0) {
+      const insert = await fetch(`${url}/rest/v1/chat_sessions`, {
+        method: 'POST',
+        headers: { ...supabaseHeaders(c), Prefer: 'return=minimal' },
+        body: JSON.stringify({
+          id: input.sessionId,
+          user_id: userId,
+          chart_name: input.chartName,
+          chart_data: input.chartData,
+          language: input.language,
+          messages: input.messages,
+        }),
+      });
+      if (!insert.ok) console.error('Failed to create chat session', insert.status, await insert.text());
+    }
+  } else {
+    console.error('Failed to update chat session', response.status, await response.text());
   }
 }
 
@@ -252,6 +249,7 @@ const askSchema = z.object({
     .optional()
     .default([]),
   language: z.enum(['en', 'hi', 'hinglish']).optional().default('en'),
+  sessionId: z.string().uuid().optional(),
 });
 
 const milanSchema = z.object({
@@ -277,7 +275,7 @@ app.use(
       const allowlist = configured.split(',').map((s: string) => s.trim());
       return allowlist.includes(origin) ? origin : allowlist[0];
     },
-    allowMethods: ['GET', 'POST', 'OPTIONS'],
+    allowMethods: ['GET', 'POST', 'DELETE', 'OPTIONS'],
     allowHeaders: ['Content-Type', 'Authorization'],
     exposeHeaders: ['X-RateLimit-Remaining', 'X-RateLimit-Limit'],
     maxAge: 86400,
@@ -300,21 +298,97 @@ app.get('/api/health', (c) => {
     geminiConfigured: Boolean(c.env.GEMINI_API_KEY?.trim()),
     timestamp: new Date().toISOString(),
   });
+});
 
-  app.get('/api/history', async (c) => {
-    const url = c.env.SUPABASE_URL?.replace(/\/+$/, '');
-    const userId = c.get('userId');
-    const response = await fetch(
-      `${url}/rest/v1/query_history?user_id=eq.${encodeURIComponent(userId)}&select=id,endpoint,question,language,request_payload,response_payload,status,created_at&order=created_at.desc&limit=100`,
-      { headers: supabaseHeaders(c, false) },
-    );
-    if (!response.ok) {
-      return c.json({ error: 'Failed to load history.' }, 502);
-    }
-    return c.json(await response.json());
-  });
+app.get('/api/history', async (c) => {
+  const url = c.env.SUPABASE_URL?.replace(/\/+$/, '');
+  const userId = c.get('userId');
+  const headers = supabaseHeaders(c, false);
+  const [queryResponse, chatResponse] = await Promise.all([
+    fetch(
+      `${url}/rest/v1/query_history?user_id=eq.${encodeURIComponent(userId)}&endpoint=eq./api/kundli/calculate&select=id,endpoint,request_payload,response_payload,created_at&order=created_at.desc&limit=100`,
+      { headers },
+    ),
+    fetch(
+      `${url}/rest/v1/chat_sessions?user_id=eq.${encodeURIComponent(userId)}&select=id,chart_name,chart_data,messages,language,created_at,updated_at&order=updated_at.desc&limit=100`,
+      { headers },
+    ),
+  ]);
+  if (!queryResponse.ok || !chatResponse.ok) {
+    return c.json({ error: 'Failed to load history.' }, 502);
+  }
+  const [queryRows, chatRows] = await Promise.all([
+    queryResponse.json() as Promise<Array<{
+      id: string;
+      request_payload: { place?: string };
+      response_payload: KundliChartData;
+      created_at: string;
+    }>>,
+    chatResponse.json() as Promise<Array<{
+      id: string;
+      chart_name: string;
+      chart_data: KundliChartData | null;
+      messages: Array<{ role: 'user' | 'assistant'; content: string; timestamp?: string }>;
+      language: string;
+      created_at: string;
+      updated_at: string;
+    }>>,
+  ]);
 
-  app.get('/api/usage', async (c) => {
+  const entries = [
+    ...chatRows.map((row) => ({
+      id: row.id,
+      kind: 'chat' as const,
+      title: row.chart_name,
+      chart: row.chart_data,
+      messages: row.messages,
+      language: row.language,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    })),
+    ...queryRows
+      .filter((row) => row.response_payload?.meta)
+      .map((row) => ({
+        id: row.id,
+        kind: 'chart' as const,
+        title: row.response_payload.meta.name,
+        chart: row.response_payload,
+        messages: [] as Array<{ role: 'user' | 'assistant'; content: string; timestamp?: string }>,
+        language: 'en',
+        createdAt: row.created_at,
+        updatedAt: row.created_at,
+      })),
+  ];
+  return c.json(entries);
+});
+
+app.delete('/api/history/:id', async (c) => {
+  const id = c.req.param('id');
+  const kind = c.req.query('kind') ?? 'chat';
+  const url = c.env.SUPABASE_URL?.replace(/\/+$/, '');
+  const userId = c.get('userId');
+  const table = kind === 'chart' ? 'query_history' : 'chat_sessions';
+  const response = await fetch(
+    `${url}/rest/v1/${table}?user_id=eq.${encodeURIComponent(userId)}&id=eq.${encodeURIComponent(id)}`,
+    { method: 'DELETE', headers: supabaseHeaders(c, false) },
+  );
+  if (!response.ok) return c.json({ error: 'Failed to remove history.' }, 502);
+  return c.json({ ok: true });
+});
+
+app.delete('/api/history', async (c) => {
+  const url = c.env.SUPABASE_URL?.replace(/\/+$/, '');
+  const userId = c.get('userId');
+  const headers = supabaseHeaders(c, false);
+  const [chatResponse, queryResponse] = await Promise.all([
+    fetch(`${url}/rest/v1/chat_sessions?user_id=eq.${encodeURIComponent(userId)}`, { method: 'DELETE', headers }),
+    fetch(`${url}/rest/v1/query_history?user_id=eq.${encodeURIComponent(userId)}`, { method: 'DELETE', headers }),
+  ]);
+  if (!chatResponse.ok || !queryResponse.ok) return c.json({ error: 'Failed to clear history.' }, 502);
+  return c.json({ ok: true });
+});
+
+app.get('/api/usage', async (c) => {
     const url = c.env.SUPABASE_URL?.replace(/\/+$/, '');
     const userId = c.get('userId');
     const today = new Date().toISOString().slice(0, 10);
@@ -334,7 +408,6 @@ app.get('/api/health', (c) => {
       limit,
       remaining: Math.max(0, limit - used),
       resetDate: `${today}T23:59:59Z`,
-    });
   });
 });
 
@@ -493,10 +566,14 @@ app.post('/api/kundli/ask', async (c) => {
       requestPayload: parsed.data,
       responsePayload: { answer },
       }),
-      answer ? saveChatHistory(c, {
+      answer && parsed.data.sessionId ? saveChatHistory(c, {
+        sessionId: parsed.data.sessionId,
         chartName: parsed.data.chartData.meta.name,
-        question: parsed.data.question,
-        answer,
+        chartData: parsed.data.chartData,
+        messages: [
+          ...parsed.data.history,
+          { role: 'assistant', content: answer, timestamp: new Date().toISOString() },
+        ],
         language: parsed.data.language,
       }) : Promise.resolve(),
     ]);
