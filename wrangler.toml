@@ -8,6 +8,8 @@ ENVIRONMENT = "development"
 CORS_ORIGIN = "*"
 GEMINI_MODEL = "gemini-3.1-flash-lite"
 FREE_DAILY_LIMIT = "5"
+SUPABASE_URL = "https://rnmlqfgmtmxjbeldttsl.supabase.co"
+SUPABASE_ANON_KEY = "sb_publishable_PE74a3DjeQrOQK9ueR2IDw_BDyu2k5e"
 
 # Uncomment and replace IDs when deploying to Cloudflare:
 # [[kv_namespaces]]
