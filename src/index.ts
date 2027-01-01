@@ -44,6 +44,9 @@ async function consumeDailyLimit(
   }
   const rows = await response.json() as Array<{ allowed: boolean; remaining: number; request_count: number }>;
   const row = rows[0];
+  if (!row) {
+    throw new Error('Unable to verify daily limit. Please try again.');
+  }
   const today = new Date().toISOString().slice(0, 10);
   return {
     allowed: row?.allowed === true,
