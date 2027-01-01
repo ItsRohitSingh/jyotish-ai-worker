@@ -276,7 +276,7 @@ app.use(
       const allowlist = configured.split(',').map((s: string) => s.trim());
       return allowlist.includes(origin) ? origin : allowlist[0];
     },
-    allowMethods: ['GET', 'POST', 'DELETE', 'OPTIONS'],
+    allowMethods: ['GET', 'POST', 'PATCH', 'DELETE', 'OPTIONS'],
     allowHeaders: ['Content-Type', 'Authorization'],
     exposeHeaders: ['X-RateLimit-Remaining', 'X-RateLimit-Limit'],
     maxAge: 86400,
@@ -425,6 +425,44 @@ app.get('/api/usage', async (c) => {
       limit,
       remaining: Math.max(0, limit - used),
       resetDate: `${today}T23:59:59Z`,
+  });
+
+  app.get('/api/profile', async (c) => {
+    const url = c.env.SUPABASE_URL?.replace(/\/+$/, '');
+    const userId = c.get('userId');
+    const response = await fetch(
+      `${url}/rest/v1/profiles?id=eq.${encodeURIComponent(userId)}&select=*`,
+      { headers: supabaseHeaders(c, false) },
+    );
+    if (!response.ok) return c.json({ error: 'Failed to load profile.' }, 502);
+    const rows = await response.json() as Array<Record<string, unknown>>;
+    return c.json(rows[0] ?? null);
+  });
+
+  app.patch('/api/profile', async (c) => {
+    const body = await c.req.json().catch(() => null);
+    if (!body || typeof body !== 'object') return c.json({ error: 'Invalid profile.' }, 400);
+    const url = c.env.SUPABASE_URL?.replace(/\/+$/, '');
+    const userId = c.get('userId');
+    const allowed = body as Record<string, unknown>;
+    const profile = {
+      display_name: typeof allowed.display_name === 'string' ? allowed.display_name : null,
+      mobile_number: typeof allowed.mobile_number === 'string' ? allowed.mobile_number : null,
+      date_of_birth: typeof allowed.date_of_birth === 'string' ? allowed.date_of_birth : null,
+      place: typeof allowed.place === 'string' ? allowed.place : null,
+      timezone: typeof allowed.timezone === 'string' ? allowed.timezone : null,
+      updated_at: new Date().toISOString(),
+    };
+    const response = await fetch(
+      `${url}/rest/v1/profiles?id=eq.${encodeURIComponent(userId)}`,
+      {
+        method: 'PATCH',
+        headers: { ...supabaseHeaders(c), Prefer: 'return=minimal' },
+        body: JSON.stringify(profile),
+      },
+    );
+    if (!response.ok) return c.json({ error: 'Failed to save profile.' }, 502);
+    return c.json({ ok: true });
   });
 });
 
