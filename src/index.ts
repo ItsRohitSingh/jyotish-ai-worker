@@ -540,7 +540,7 @@ app.get('/api/cities', async (c) => {
         country,
         lat: Number(lat.toFixed(4)),
         lng: Number(lng.toFixed(4)),
-        timezone: inferTimezoneFromCoords(lat, lng, country),
+        timezone: inferTimezoneFromCoords(lat, lng, country, state),
       };
     });
 

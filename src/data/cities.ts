@@ -104,7 +104,7 @@ export function searchBundledCities(query: string, limit = 8): CityEntry[] {
 /**
  * Rough IANA timezone heuristic from longitude when Nominatim doesn't return one.
  */
-export function inferTimezoneFromCoords(lat: number, lng: number, country?: string): string {
+export function inferTimezoneFromCoords(lat: number, lng: number, country?: string, state?: string): string {
   const c = (country ?? '').toLowerCase();
   if (c.includes('india')) return 'Asia/Kolkata';
   if (c.includes('nepal')) return 'Asia/Kathmandu';
@@ -115,6 +115,18 @@ export function inferTimezoneFromCoords(lat: number, lng: number, country?: stri
   if (c.includes('australia')) return lng > 140 ? 'Australia/Sydney' : 'Australia/Perth';
   if (c.includes('japan')) return 'Asia/Tokyo';
   if (c.includes('new zealand')) return 'Pacific/Auckland';
+  if (c.includes('mexico') || c.includes('méxico')) {
+    const region = (state ?? '').toLowerCase();
+    if (region.includes('baja california')) return 'America/Tijuana';
+    if (region.includes('baja california sur')) return 'America/Mazatlan';
+    if (region.includes('sonora')) return 'America/Hermosillo';
+    if (region.includes('sinaloa')) return 'America/Mazatlan';
+    if (region.includes('nayarit')) return 'America/Mazatlan';
+    if (region.includes('quintana roo')) return 'America/Cancun';
+    if (region.includes('chihuahua')) return 'America/Chihuahua';
+    if (region.includes('nuevo leon') || region.includes('nuevo león')) return 'America/Monterrey';
+    return 'America/Mexico_City';
+  }
 
   const offsetHours = Math.round(lng / 15);
   if (offsetHours === 0) return 'UTC';
