@@ -9,6 +9,7 @@ import {
   generateMilanAiSummary,
   streamAstrologyReading,
 } from './services/gemini';
+import { getIstResetDate, getIstUsageDate } from './services/istUsage';
 import type { CityEntry, Env, KundliChartData, KundliMilanResult } from './types';
 
 type AppVariables = { userId: string };
@@ -47,12 +48,13 @@ async function consumeDailyLimit(
   if (!row) {
     throw new Error('Unable to verify daily limit. Please try again.');
   }
-  const today = new Date().toISOString().slice(0, 10);
+  const today = getIstUsageDate();
+  const resetDate = getIstResetDate();
   return {
     allowed: row?.allowed === true,
     remaining: row?.remaining ?? 0,
     limit,
-    resetDate: `${today}T23:59:59Z`,
+    resetDate,
   };
 }
 
@@ -411,7 +413,8 @@ app.delete('/api/history', async (c) => {
 app.get('/api/usage', async (c) => {
     const url = c.env.SUPABASE_URL?.replace(/\/+$/, '');
     const userId = c.get('userId');
-    const today = new Date().toISOString().slice(0, 10);
+    const today = getIstUsageDate();
+    const resetDate = getIstResetDate();
     const response = await fetch(
       `${url}/rest/v1/daily_usage?user_id=eq.${encodeURIComponent(userId)}&usage_date=eq.${today}&operation=eq.ask&select=request_count`,
       { headers: supabaseHeaders(c, false) },
@@ -427,7 +430,7 @@ app.get('/api/usage', async (c) => {
       used,
       limit,
       remaining: Math.max(0, limit - used),
-      resetDate: `${today}T23:59:59Z`,
+      resetDate,
   });
 
   app.get('/api/profile', async (c) => {

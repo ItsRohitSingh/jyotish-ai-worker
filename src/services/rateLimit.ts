@@ -1,4 +1,5 @@
 import type { Env } from '../types';
+import { getIstResetDate, getIstUsageDate } from './istUsage';
 
 export interface RateLimitResult {
   allowed: boolean;
@@ -21,7 +22,8 @@ export async function checkDailyRateLimit(
   operation: 'ask' | 'predictions' | 'milan' = 'ask',
 ): Promise<RateLimitResult> {
   const limit = Math.max(1, Number(env.FREE_DAILY_LIMIT ?? '5') || 5);
-  const today = new Date().toISOString().slice(0, 10);
+  const today = getIstUsageDate();
+  const resetDate = getIstResetDate();
   const key = `rl:${operation}:${today}:${clientIp || 'unknown'}`;
 
   let currentCount = 0;
@@ -34,7 +36,7 @@ export async function checkDailyRateLimit(
         allowed: false,
         remaining: 0,
         limit,
-        resetDate: `${today}T23:59:59Z`,
+        resetDate,
       };
     }
     await env.RATE_LIMIT_KV.put(key, String(currentCount + 1), {
@@ -48,7 +50,7 @@ export async function checkDailyRateLimit(
         allowed: false,
         remaining: 0,
         limit,
-        resetDate: `${today}T23:59:59Z`,
+        resetDate,
       };
     }
     currentCount += 1;
@@ -59,6 +61,6 @@ export async function checkDailyRateLimit(
     allowed: true,
     remaining: Math.max(0, limit - currentCount),
     limit,
-    resetDate: `${today}T23:59:59Z`,
+    resetDate,
   };
 }
