@@ -165,11 +165,13 @@ export async function generateLifeAreaPredictions(
       : '';
   const question = `${languageInstruction(language)}${hinglishContract}
 
-Using only the verified chart data, return brief basic predictions for exactly these life areas:
+Using only the verified chart data, return detailed predictions for exactly these life areas:
 Career, Marriage, Behaviour, Wealth, Home, and Health.
 Return a JSON object with this exact shape:
 {"predictions":[{"area":"Career","prediction":"..."}, ...]}
-Keep each prediction to 2-3 sentences, constructive and non-fatalistic. Do not include markdown, commentary, or any area other than the six listed.`;
+Write a substantial 140-220 word prediction for each area. Explain the relevant planetary placements,
+house strengths/challenges, active dasha timing, and practical guidance. Be constructive and
+non-fatalistic. Do not include markdown, commentary, or any area other than the six listed.`;
 
   const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
   const request = {
@@ -180,7 +182,7 @@ Keep each prediction to 2-3 sentences, constructive and non-fatalistic. Do not i
       contents: [{ role: 'user', parts: [{ text: question }] }],
       generationConfig: {
         temperature: 0.55,
-        maxOutputTokens: 900,
+        maxOutputTokens: 4500,
         responseMimeType: 'application/json',
       },
     }),

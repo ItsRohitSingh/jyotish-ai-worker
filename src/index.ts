@@ -264,6 +264,20 @@ const milanSchema = z.object({
   language: z.enum(['en', 'hi', 'hinglish']).optional().default('en'),
 });
 
+const milanAskSchema = z.object({
+  milan: z.custom<KundliMilanResult>(
+    (val) => Boolean(val && typeof val === 'object' && 'kutas' in val && 'personAChart' in val),
+    'Valid Kundli Milan result is required',
+  ),
+  question: z.string().trim().min(2).max(1200),
+  history: z.array(z.object({
+    role: z.enum(['user', 'assistant']),
+    content: z.string().max(6000),
+    timestamp: z.string().optional(),
+  })).optional().default([]),
+  language: z.enum(['en', 'hi', 'hinglish']).optional().default('en'),
+});
+
 const predictionsSchema = z.object({
   chartData: z.custom<KundliChartData>(
     (val) => Boolean(val && typeof val === 'object' && 'planets' in val && 'ascendant' in val),
@@ -431,9 +445,10 @@ app.get('/api/usage', async (c) => {
       limit,
       remaining: Math.max(0, limit - used),
       resetDate,
-  });
+    });
+});
 
-  app.get('/api/profile', async (c) => {
+app.get('/api/profile', async (c) => {
     const url = c.env.SUPABASE_URL?.replace(/\/+$/, '');
     const userId = c.get('userId');
     const response = await fetch(
@@ -445,7 +460,7 @@ app.get('/api/usage', async (c) => {
     return c.json(rows[0] ?? null);
   });
 
-  app.patch('/api/profile', async (c) => {
+app.patch('/api/profile', async (c) => {
     const body = await c.req.json().catch(() => null);
     if (!body || typeof body !== 'object') return c.json({ error: 'Invalid profile.' }, 400);
     const url = c.env.SUPABASE_URL?.replace(/\/+$/, '');
@@ -469,7 +484,6 @@ app.get('/api/usage', async (c) => {
     );
     if (!response.ok) return c.json({ error: 'Failed to save profile.' }, 502);
     return c.json({ ok: true });
-  });
 });
 
 /**
@@ -652,6 +666,63 @@ app.post('/api/kundli/ask', async (c) => {
       );
     }
   }
+
+  return new Response(clientStream, {
+    status: 200,
+    headers: {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache, no-transform',
+      Connection: 'keep-alive',
+      'X-RateLimit-Remaining': String(rateLimit.remaining),
+      'X-RateLimit-Limit': String(rateLimit.limit),
+    },
+  });
+});
+
+app.post('/api/kundli/milan/ask', async (c) => {
+  const parsed = milanAskSchema.safeParse(await c.req.json().catch(() => null));
+  if (!parsed.success) {
+    return c.json({ error: 'Invalid Milan consultation request', details: parsed.error.flatten() }, 400);
+  }
+
+  const rateLimit = await consumeDailyLimit(c, 'ask');
+  if (!rateLimit.allowed) {
+    return c.json({
+      error: `Daily free consultation limit (${rateLimit.limit}/day) reached.`,
+      rateLimit,
+    }, 429);
+  }
+
+  const milan = parsed.data.milan;
+  const context = [
+    'Kundli Milan context:',
+    `Partner A: ${milan.personAChart.meta.name}`,
+    `Partner B: ${milan.personBChart.meta.name}`,
+    `Score: ${milan.totalScore}/${milan.maxScore} (${milan.compatibilityBand})`,
+    `Kutas: ${milan.kutas.map((k) => `${k.name} ${k.score}/${k.maxScore}`).join(', ')}`,
+    `Manglik: ${milan.manglik.summary}`,
+    `Dosha alerts: ${milan.doshaAlerts.join('; ') || 'None'}`,
+  ].join('\n');
+
+  const stream = streamAstrologyReading({
+    env: c.env,
+    chartData: milan.personAChart,
+    question: `${context}\n\nAnswer based on both partners' charts and the Milan details above.\n\n${parsed.data.question}`,
+    history: parsed.data.history.slice(0, -1),
+    language: parsed.data.language,
+  });
+
+  const [clientStream, historyStream] = stream.tee();
+  c.executionCtx.waitUntil((async () => {
+    const reading = await collectSseReading(historyStream).catch(() => null);
+    await saveHistory(c, {
+      endpoint: '/api/kundli/milan/ask',
+      question: parsed.data.question,
+      language: parsed.data.language,
+      requestPayload: parsed.data,
+      responsePayload: { answer: reading?.answer ?? '' },
+    });
+  })());
 
   return new Response(clientStream, {
     status: 200,
